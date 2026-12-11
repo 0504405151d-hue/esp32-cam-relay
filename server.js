@@ -13,7 +13,7 @@ const html = `<!DOCTYPE html>
   </style>
 </head>
 <body>
-  <img id="stream" alt="Ожидание потока с камеры...">
+  <img id="stream" alt="Подключение к камере...">
   <script>
     const img = document.getElementById('stream');
     const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
@@ -37,25 +37,37 @@ const server = http.createServer((req, res) => {
 
 const wss = new WebSocket.Server({ noServer: true });
 const viewers = new Set();
+let camSocket = null;
+
+function notifyCam() {
+  if (camSocket && camSocket.readyState === WebSocket.OPEN) {
+    camSocket.send(viewers.size > 0 ? 'START' : 'STOP');
+  }
+}
 
 wss.on('connection', (ws, req) => {
   if (req.url === '/cam') {
+    camSocket = ws;
+    notifyCam();
     ws.on('message', (data) => {
-      // Мгновенно пересылаем кадр активному зрителю без буферизации
       for (const viewer of viewers) {
         if (viewer.readyState === WebSocket.OPEN && viewer.bufferedAmount === 0) {
           viewer.send(data);
         }
       }
     });
+    ws.on('close', () => { if (camSocket === ws) camSocket = null; });
   } else if (req.url === '/view') {
     viewers.add(ws);
-    ws.on('close', () => viewers.delete(ws));
+    notifyCam();
+    ws.on('close', () => {
+      viewers.delete(ws);
+      notifyCam();
+    });
   }
 });
 
 server.on('upgrade', (req, socket, head) => {
-  // Отключаем TCP-задержку (алгоритм Нагла) для минимального пинга
   socket.setNoDelay(true);
   wss.handleUpgrade(req, socket, head, (ws) => {
     wss.emit('connection', ws, req);
