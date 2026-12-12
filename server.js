@@ -1,229 +1,119 @@
+const express = require('express');
 const http = require('http');
 const WebSocket = require('ws');
 
-const html = `<!DOCTYPE html>
+const app = express();
+const server = http.createServer(app);
+const wss = new WebSocket.Server({ server });
+
+let camSocket = null;
+let micSocket = null;
+const viewers = new Set();
+
+// Функция управления: включаем поток только если есть зрители
+function updateStreamState() {
+  const cmd = viewers.size > 0 ? 'START' : 'STOP';
+  if (camSocket && camSocket.readyState === WebSocket.OPEN) camSocket.send(cmd);
+  if (micSocket && micSocket.readyState === WebSocket.OPEN) micSocket.send(cmd);
+}
+
+const htmlPage = `
+<!DOCTYPE html>
 <html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>ESP32-CAM Live</title>
-  <style>
-    body { margin: 0; background: #111; color: #fff; font-family: sans-serif; display: flex; justify-content: center; align-items: center; height: 100vh; overflow: hidden; }
-    img { max-width: 100%; max-height: 100vh; object-fit: contain; }
-    #offline-badge {
-      position: fixed; top: 20px; left: 50%; transform: translateX(-50%);
-      background: rgba(220, 38, 38, 0.9); padding: 10px 20px; border-radius: 30px;
-      font-size: 15px; font-weight: bold; display: flex; align-items: center; gap: 8px;
-      box-shadow: 0 4px 12px rgba(0,0,0,0.5); z-index: 10; transition: opacity 0.3s;
-    }
-    .hidden { opacity: 0; pointer-events: none; }
-    #controls {
-      position: fixed; bottom: 25px; left: 50%; transform: translateX(-50%);
-      display: flex; gap: 12px; z-index: 10;
-    }
-    button {
-      background: rgba(30, 30, 30, 0.85); color: #fff; border: 1px solid rgba(255,255,255,0.25);
-      padding: 12px 22px; border-radius: 30px; font-size: 16px; cursor: pointer;
-      backdrop-filter: blur(5px); transition: 0.2s;
-    }
-    button.active { background: #eab308; color: #000; border-color: #eab308; font-weight: bold; }
-    #q-badge {
-      position: fixed; top: 20px; right: 20px; background: rgba(0,0,0,0.6);
-      padding: 6px 12px; border-radius: 15px; font-size: 12px; color: #aaa;
-    }
-  </style>
+  <title>Камера + Микрофон</title>
 </head>
-<body>
-  <div id="offline-badge">📡 Нет интернета / Ожидание видео...</div>
-  <div id="q-badge">Качество: Авто</div>
-  <img id="stream">
-  <div id="controls">
-    <button id="led-btn" onclick="toggleLed()">💡 Фонарик: ВЫКЛ</button>
-  </div>
+<body style="font-family:sans-serif; text-align:center; background:#111; color:#fff; margin:0; padding:20px;">
+  <h3>Прямой эфир (ESP32-CAM + S3)</h3>
+  <img id="video" style="width:100%; max-width:480px; border-radius:10px; background:#222; min-height:240px;" />
+  <br><br>
+  <button id="btn" onclick="startAll()" style="font-size:18px; padding:12px 25px; cursor:pointer; border-radius:8px;">▶ Включить видео и звук</button>
+  <p id="status" style="color:#aaa;">Нажмите кнопку для запуска</p>
 
   <script>
-    const img = document.getElementById('stream');
-    const badge = document.getElementById('offline-badge');
-    const ledBtn = document.getElementById('led-btn');
-    const qBadge = document.getElementById('q-badge');
-    const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
-    
-    let ws;
-    let ledState = false;
-    let lastFrameTime = 0;
-    let oldUrl = null;
+    function startAll() {
+      document.getElementById('btn').style.display = 'none';
+      document.getElementById('status').innerText = 'Подключение...';
 
-    function connect() {
-      ws = new WebSocket(proto + location.host + '/view');
-      ws.binaryType = 'blob';
+      const audioCtx = new (window.AudioContext || window.webkitAudioContext)({sampleRate: 16000});
+      const protocol = location.protocol === 'https:' ? 'wss://' : 'ws://';
+      const ws = new WebSocket(protocol + location.host + '/view');
+      ws.binaryType = 'arraybuffer';
+      let nextTime = audioCtx.currentTime + 0.1;
 
-      ws.onopen = () => {
-        // При переподключении синхронизируем состояние кнопки
-        ws.send(ledState ? 'LED_ON' : 'LED_OFF');
-      };
+      ws.onopen = () => document.getElementById('status').innerText = 'В эфире';
+      ws.onclose = () => document.getElementById('status').innerText = 'Отключено';
 
-      ws.onmessage = (e) => {
-        if (typeof e.data === 'string') {
-          if (e.data.startsWith('Q:')) {
-            qBadge.textContent = 'Качество: ' + e.data.slice(2);
-          }
-          return;
+      ws.onmessage = (event) => {
+        const view = new Uint8Array(event.data);
+        const type = view[0]; // 1 = видео (JPEG), 2 = звук (PCM)
+        const payload = event.data.slice(1);
+
+        if (type === 1) {
+          const blob = new Blob([payload], { type: 'image/jpeg' });
+          const img = document.getElementById('video');
+          if (img.src) URL.revokeObjectURL(img.src);
+          img.src = URL.createObjectURL(blob);
+        } else if (type === 2) {
+          const int16 = new Int16Array(payload);
+          const float32 = new Float32Array(int16.length);
+          for (let i = 0; i < int16.length; i++) float32[i] = int16[i] / 32768.0;
+
+          const buffer = audioCtx.createBuffer(1, float32.length, 16000);
+          buffer.getChannelData(0).set(float32);
+          const source = audioCtx.createBufferSource();
+          source.buffer = buffer;
+          source.connect(audioCtx.destination);
+
+          if (nextTime < audioCtx.currentTime) nextTime = audioCtx.currentTime + 0.05;
+          source.start(nextTime);
+          nextTime += buffer.duration;
         }
-        lastFrameTime = Date.now();
-        badge.classList.add('hidden');
-        const url = URL.createObjectURL(e.data);
-        img.src = url;
-        if (oldUrl) URL.revokeObjectURL(oldUrl);
-        oldUrl = url;
-      };
-
-      ws.onclose = () => {
-        badge.classList.remove('hidden');
-        setTimeout(connect, 1500);
       };
     }
-
-    function toggleLed() {
-      ledState = !ledState;
-      ledBtn.textContent = ledState ? '💡 Фонарик: ВКЛ' : '💡 Фонарик: ВЫКЛ';
-      ledBtn.classList.toggle('active', ledState);
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(ledState ? 'LED_ON' : 'LED_OFF');
-      }
-    }
-
-    // Проверка на зависание потока при обрыве интернета
-    setInterval(() => {
-      if (!navigator.onLine || Date.now() - lastFrameTime > 2500) {
-        badge.classList.remove('hidden');
-      }
-    }, 500);
-
-    window.addEventListener('offline', () => badge.classList.remove('hidden'));
-    connect();
   </script>
 </body>
-</html>`;
+</html>
+`;
 
-const server = http.createServer((req, res) => {
-  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-  res.end(html);
-});
-
-const wss = new WebSocket.Server({ noServer: true });
-const viewers = new Set();
-let camSocket = null;
-let ledOn = false;
-let currentQuality = 'MED'; // HIGH, MED, LOW
-let dropStreak = 0;
-let goodStreak = 0;
-
-function sendToCam(msg) {
-  if (camSocket && camSocket.readyState === WebSocket.OPEN) {
-    camSocket.send(msg);
-  }
-}
-
-function broadcastText(msg) {
-  for (const v of viewers) {
-    if (v.readyState === WebSocket.OPEN) v.send(msg);
-  }
-}
-
-function notifyCamState() {
-  if (viewers.size > 0) {
-    sendToCam('START');
-    sendToCam(ledOn ? 'LED_ON' : 'LED_OFF');
-    sendToCam('Q_' + currentQuality);
-  } else {
-    sendToCam('STOP');
-    sendToCam('LED_OFF'); // Автовыключение фонарика, если все вышли (бережет АКБ)
-  }
-}
+app.get('/', (req, res) => res.send(htmlPage));
 
 wss.on('connection', (ws, req) => {
-  if (req.url === '/cam') {
+  const path = req.url;
+
+  if (path === '/cam') {
     camSocket = ws;
-    notifyCamState();
-
-    ws.on('message', (data) => {
-      if (viewers.size === 0) return;
-
-      let congested = false;
-      for (const viewer of viewers) {
-        if (viewer.readyState === WebSocket.OPEN) {
-          if (viewer.bufferedAmount === 0) {
-            viewer.send(data);
-          } else {
-            congested = true; // Канал зрителя не успевает принимать кадры
-          }
-        }
-      }
-
-      // Автоматическая подстройка качества под скорость интернета
-      if (congested) {
-        dropStreak++;
-        goodStreak = 0;
-        if (dropStreak >= 5) {
-          dropStreak = 0;
-          if (currentQuality === 'HIGH') {
-            currentQuality = 'MED';
-            sendToCam('Q_MED');
-            broadcastText('Q:Среднее (Авто)');
-          } else if (currentQuality === 'MED') {
-            currentQuality = 'LOW';
-            sendToCam('Q_LOW');
-            broadcastText('Q:Низкое / Слабый интернет');
-          }
-        }
-      } else {
-        goodStreak++;
-        dropStreak = 0;
-        if (goodStreak >= 60) { // Если 60 кадров подряд прошли без задержек — поднимаем качество
-          goodStreak = 0;
-          if (currentQuality === 'LOW') {
-            currentQuality = 'MED';
-            sendToCam('Q_MED');
-            broadcastText('Q:Среднее (Авто)');
-          } else if (currentQuality === 'MED') {
-            currentQuality = 'HIGH';
-            sendToCam('Q_HIGH');
-            broadcastText('Q:Высокое (Авто)');
-          }
-        }
+    updateStreamState();
+    ws.on('message', (data, isBinary) => {
+      if (isBinary && viewers.size > 0) {
+        const packet = Buffer.concat([Buffer.from([1]), data]); // Метка 1 = Видео
+        viewers.forEach(v => { if (v.readyState === WebSocket.OPEN) v.send(packet, { binary: true }); });
       }
     });
-
     ws.on('close', () => { if (camSocket === ws) camSocket = null; });
 
-  } else if (req.url === '/view') {
-    viewers.add(ws);
-    notifyCamState();
-
-    ws.on('message', (msg) => {
-      const text = msg.toString();
-      if (text === 'LED_ON') {
-        ledOn = true;
-        sendToCam('LED_ON');
-      } else if (text === 'LED_OFF') {
-        ledOn = false;
-        sendToCam('LED_OFF');
+  } else if (path === '/mic') {
+    micSocket = ws;
+    updateStreamState();
+    ws.on('message', (data, isBinary) => {
+      if (isBinary && viewers.size > 0) {
+        const packet = Buffer.concat([Buffer.from([2]), data]); // Метка 2 = Звук
+        viewers.forEach(v => { if (v.readyState === WebSocket.OPEN) v.send(packet, { binary: true }); });
       }
     });
+    ws.on('close', () => { if (micSocket === ws) micSocket = null; });
 
+  } else if (path === '/view') {
+    viewers.add(ws);
+    updateStreamState();
     ws.on('close', () => {
       viewers.delete(ws);
-      notifyCamState();
+      updateStreamState();
     });
   }
-});
-
-server.on('upgrade', (req, socket, head) => {
-  socket.setNoDelay(true);
-  wss.handleUpgrade(req, socket, head, (ws) => {
-    wss.emit('connection', ws, req);
-  });
 });
 
 const PORT = process.env.PORT || 3000;
-server.listen(PORT, () => console.log('Relay running on port ' + PORT));
+server.listen(PORT, () => console.log('Server running on port ' + PORT));
