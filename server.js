@@ -1,16 +1,17 @@
-const express = require('express');
 const http = require('http');
 const WebSocket = require('ws');
 
-const app = express();
-const server = http.createServer(app);
+const server = http.createServer((req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+  res.end(htmlPage);
+});
+
 const wss = new WebSocket.Server({ server });
 
 let camSocket = null;
 let micSocket = null;
 const viewers = new Set();
 
-// Включаем передачу данных с плат только если есть хотя бы один зритель в браузере
 function updateStreamState() {
   const cmd = viewers.size > 0 ? 'START' : 'STOP';
   if (camSocket && camSocket.readyState === WebSocket.OPEN) camSocket.send(cmd);
@@ -51,7 +52,6 @@ const htmlPage = `
     let lastFrameTime = 0;
     let audioPackets = 0;
 
-    // Таблицы декодера IMA ADPCM
     const indexTable = [-1,-1,-1,-1,2,4,6,8,-1,-1,-1,-1,2,4,6,8];
     const stepTable = [
       7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,
@@ -164,8 +164,6 @@ const htmlPage = `
 </html>
 `;
 
-app.get('/', (req, res) => res.send(htmlPage));
-
 wss.on('connection', (ws, req) => {
   const path = req.url;
 
@@ -206,5 +204,5 @@ wss.on('connection', (ws, req) => {
   }
 });
 
-const PORT = process.env.PORT || 3000;
-server.listen(PORT, () => console.log('Server running on port ' + PORT));
+const PORT = process.env.PORT || 10000;
+server.listen(PORT, () => console.log('Relay running on port ' + PORT));
