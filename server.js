@@ -25,23 +25,30 @@ const htmlPage = `
   <title>ESP32-CAM + Mic Live</title>
 </head>
 <body style="font-family:sans-serif; text-align:center; background:#111; color:#fff; margin:0; padding:15px;">
-  <h3>ESP32-CAM + Звук Live</h3>
-  <p id="status" style="color:#aaa;">📡 Ожидание подключения...</p>
+  <h3>ESP32-CAM Live</h3>
+  <p id="status" style="color:#aaa;">📡 Ожидание видео и звука...</p>
   <img id="video" style="width:100%; max-width:480px; border-radius:10px; background:#222; min-height:240px;" />
   <br><br>
-  <button id="btn" onclick="startAll()" style="font-size:18px; padding:12px 25px; cursor:pointer; border-radius:8px; background:#28a745; color:#fff; border:none;">▶ Включить видео и звук</button>
+  <button id="btn" onclick="startAll()" style="font-size:18px; padding:12px 25px; cursor:pointer; border-radius:8px; background:#28a745; color:#fff; border:none;">▶ Подключиться (Видео + Звук)</button>
   <br><br>
   <div>
-    <button onclick="sendCmd('FLASH_TOGGLE')" style="padding:10px 15px; font-size:15px;">💡 Фонарик</button>
-    <select onchange="sendCmd('QUALITY:' + this.value)" style="padding:10px; font-size:15px;">
-      <option value="AUTO">Качество: Авто</option>
-      <option value="HIGH">Высокое</option>
-      <option value="LOW">Низкое (экономия)</option>
+    <label>Качество: </label>
+    <select id="qual" onchange="changeQuality(this.value)" style="padding:8px; font-size:15px; border-radius:5px;">
+      <option value="AUTO">Авто</option>
+      <option value="Q_HIGH">Высокое (CIF)</option>
+      <option value="Q_MED">Среднее (QVGA)</option>
+      <option value="Q_LOW">Низкое (Эконом)</option>
     </select>
+    &nbsp;&nbsp;
+    <button id="ledBtn" onclick="toggleLed()" style="padding:8px 15px; font-size:15px; border-radius:5px; cursor:pointer;">💡 Фонарик: ВЫКЛ</button>
   </div>
 
   <script>
     let ws = null;
+    let ledOn = false;
+    let lastFrameTime = 0;
+
+    // Декодер IMA ADPCM (8 кГц)
     const indexTable = [-1,-1,-1,-1,2,4,6,8,-1,-1,-1,-1,2,4,6,8];
     const stepTable = [
       7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,
@@ -81,8 +88,16 @@ const htmlPage = `
       return out;
     }
 
-    function sendCmd(cmd) {
-      if (ws && ws.readyState === WebSocket.OPEN) ws.send(cmd);
+    function changeQuality(val) {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      ws.send(val === 'AUTO' ? 'Q_MED' : val);
+    }
+
+    function toggleLed() {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      ledOn = !ledOn;
+      ws.send(ledOn ? 'LED_ON' : 'LED_OFF');
+      document.getElementById('ledBtn').innerText = ledOn ? '💡 Фонарик: ВКЛ' : '💡 Фонарик: ВЫКЛ';
     }
 
     function startAll() {
@@ -93,8 +108,17 @@ const htmlPage = `
       ws.binaryType = 'arraybuffer';
       let nextTime = audioCtx.currentTime + 0.1;
 
-      ws.onopen = () => document.getElementById('status').innerText = '🟢 В эфире';
-      ws.onclose = () => document.getElementById('status').innerText = '🔴 Отключено';
+      ws.onopen = () => {
+        document.getElementById('status').innerText = '🟢 Подключено';
+        lastFrameTime = Date.now();
+      };
+      ws.onclose = () => document.getElementById('status').innerText = '📡 Нет интернета / Связь потеряна...';
+
+      setInterval(() => {
+        if (ws && ws.readyState === WebSocket.OPEN && Date.now() - lastFrameTime > 4000) {
+          document.getElementById('status').innerText = '📡 Слабый сигнал / Ожидание кадров...';
+        }
+      }, 2000);
 
       ws.onmessage = (event) => {
         const view = new Uint8Array(event.data);
@@ -102,6 +126,8 @@ const htmlPage = `
         const payload = event.data.slice(1);
 
         if (type === 1) {
+          lastFrameTime = Date.now();
+          document.getElementById('status').innerText = '🟢 В эфире';
           const blob = new Blob([payload], { type: 'image/jpeg' });
           const img = document.getElementById('video');
           if (img.src) URL.revokeObjectURL(img.src);
@@ -155,7 +181,6 @@ wss.on('connection', (ws, req) => {
   } else if (path === '/view') {
     viewers.add(ws);
     updateStreamState();
-    // Пересылаем команды фонарика и качества от зрителя к камере
     ws.on('message', (msg) => {
       if (camSocket && camSocket.readyState === WebSocket.OPEN) {
         camSocket.send(msg.toString());
