@@ -10,7 +10,7 @@ let camSocket = null;
 let micSocket = null;
 const viewers = new Set();
 
-// Функция управления: включаем поток только если есть зрители
+// Отправляем START, когда хотя бы один человек открыл страницу, и STOP, когда все вышли
 function updateStreamState() {
   const cmd = viewers.size > 0 ? 'START' : 'STOP';
   if (camSocket && camSocket.readyState === WebSocket.OPEN) camSocket.send(cmd);
@@ -23,32 +23,77 @@ const htmlPage = `
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Камера + Микрофон</title>
+  <title>Управление роботом</title>
 </head>
 <body style="font-family:sans-serif; text-align:center; background:#111; color:#fff; margin:0; padding:20px;">
-  <h3>Прямой эфир (ESP32-CAM + S3)</h3>
+  <h3>Робот (Прямой эфир)</h3>
   <img id="video" style="width:100%; max-width:480px; border-radius:10px; background:#222; min-height:240px;" />
   <br><br>
-  <button id="btn" onclick="startAll()" style="font-size:18px; padding:12px 25px; cursor:pointer; border-radius:8px;">▶ Включить видео и звук</button>
+  <button id="btn" onclick="startAll()" style="font-size:18px; padding:12px 25px; cursor:pointer; border-radius:8px;">▶ Подключиться к роботу</button>
   <p id="status" style="color:#aaa;">Нажмите кнопку для запуска</p>
 
   <script>
+    // Таблицы декодера IMA ADPCM
+    const indexTable = [-1,-1,-1,-1,2,4,6,8,-1,-1,-1,-1,2,4,6,8];
+    const stepTable = [
+      7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,
+      50,55,60,66,73,80,88,97,107,118,130,143,157,173,190,209,230,
+      253,279,307,337,371,408,449,494,544,598,658,724,796,876,963,
+      1060,1166,1282,1411,1552,1707,1878,2066,2272,2499,2749,3024,
+      3327,3660,4026,4428,4871,5358,5894,6484,7132,7845,8630,9493,
+      10442,11487,12635,13899,15289,16818,18500,20350,22385,24623,
+      27086,29794,32767
+    ];
+
+    function decodeADPCM(buffer) {
+      const view = new DataView(buffer);
+      let predictor = view.getInt16(0, true);
+      let index = view.getUint8(2);
+      const data = new Uint8Array(buffer, 4);
+      const out = new Float32Array(data.length * 2);
+      let outIdx = 0;
+
+      for (let i = 0; i < data.length; i++) {
+        const byte = data[i];
+        for (let nib = 0; nib < 2; nib++) {
+          const code = (nib === 0) ? (byte & 0x0F) : (byte >> 4);
+          const step = stepTable[index];
+          let diff = step >> 3;
+          if (code & 1) diff += step >> 2;
+          if (code & 2) diff += step >> 1;
+          if (code & 4) diff += step;
+          if (code & 8) predictor -= diff;
+          else predictor += diff;
+
+          if (predictor > 32767) predictor = 32767;
+          if (predictor < -32768) predictor = -32768;
+
+          index += indexTable[code];
+          if (index < 0) index = 0;
+          if (index > 88) index = 88;
+
+          out[outIdx++] = predictor / 32768.0;
+        }
+      }
+      return out;
+    }
+
     function startAll() {
       document.getElementById('btn').style.display = 'none';
       document.getElementById('status').innerText = 'Подключение...';
 
-      const audioCtx = new (window.AudioContext || window.webkitAudioContext)({sampleRate: 16000});
+      const audioCtx = new (window.AudioContext || window.webkitAudioContext)({sampleRate: 8000});
       const protocol = location.protocol === 'https:' ? 'wss://' : 'ws://';
       const ws = new WebSocket(protocol + location.host + '/view');
       ws.binaryType = 'arraybuffer';
       let nextTime = audioCtx.currentTime + 0.1;
 
-      ws.onopen = () => document.getElementById('status').innerText = 'В эфире';
+      ws.onopen = () => document.getElementById('status').innerText = 'В эфире (ADPCM 8кГц)';
       ws.onclose = () => document.getElementById('status').innerText = 'Отключено';
 
       ws.onmessage = (event) => {
         const view = new Uint8Array(event.data);
-        const type = view[0]; // 1 = видео (JPEG), 2 = звук (PCM)
+        const type = view[0];
         const payload = event.data.slice(1);
 
         if (type === 1) {
@@ -57,11 +102,8 @@ const htmlPage = `
           if (img.src) URL.revokeObjectURL(img.src);
           img.src = URL.createObjectURL(blob);
         } else if (type === 2) {
-          const int16 = new Int16Array(payload);
-          const float32 = new Float32Array(int16.length);
-          for (let i = 0; i < int16.length; i++) float32[i] = int16[i] / 32768.0;
-
-          const buffer = audioCtx.createBuffer(1, float32.length, 16000);
+          const float32 = decodeADPCM(payload);
+          const buffer = audioCtx.createBuffer(1, float32.length, 8000);
           buffer.getChannelData(0).set(float32);
           const source = audioCtx.createBufferSource();
           source.buffer = buffer;
@@ -88,7 +130,7 @@ wss.on('connection', (ws, req) => {
     updateStreamState();
     ws.on('message', (data, isBinary) => {
       if (isBinary && viewers.size > 0) {
-        const packet = Buffer.concat([Buffer.from([1]), data]); // Метка 1 = Видео
+        const packet = Buffer.concat([Buffer.from([1]), data]);
         viewers.forEach(v => { if (v.readyState === WebSocket.OPEN) v.send(packet, { binary: true }); });
       }
     });
@@ -99,7 +141,7 @@ wss.on('connection', (ws, req) => {
     updateStreamState();
     ws.on('message', (data, isBinary) => {
       if (isBinary && viewers.size > 0) {
-        const packet = Buffer.concat([Buffer.from([2]), data]); // Метка 2 = Звук
+        const packet = Buffer.concat([Buffer.from([2]), data]);
         viewers.forEach(v => { if (v.readyState === WebSocket.OPEN) v.send(packet, { binary: true }); });
       }
     });
