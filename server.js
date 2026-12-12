@@ -4,7 +4,7 @@ const WebSocket = require('ws');
 const server = http.createServer((req, res) => {
   res.writeHead(200, {
     'Content-Type': 'text/html; charset=utf-8',
-    'Cache-Control': 'no-store, no-cache, must-revalidate' // Запрещаем браузеру брать старую страницу из кэша
+    'Cache-Control': 'no-store, no-cache, must-revalidate'
   });
   res.end(htmlPage);
 });
@@ -37,7 +37,10 @@ const htmlPage = `
   <br><br>
   <button id="btn" onclick="startAll()" style="font-size:18px; padding:14px 28px; cursor:pointer; border-radius:8px; background:#28a745; color:#fff; border:none;">▶ ВКЛЮЧИТЬ РОБОТА</button>
   <button id="userCamBtn" onclick="toggleUserCam()" style="display:none; font-size:16px; padding:12px 20px; cursor:pointer; border-radius:8px; background:#007bff; color:#fff; border:none; margin-top:8px;">📷 Включить мою камеру на экран</button>
-  <br><br>
+  <br>
+  <video id="localVideo" autoplay playsinline muted style="display:none; width:120px; height:120px; border-radius:50%; object-fit:cover; margin:12px auto 0; border:2px solid #007bff;"></video>
+  <canvas id="localCanvas" width="240" height="240" style="display:none;"></canvas>
+  <br>
   <div>
     <label>Качество: </label>
     <select id="qual" onchange="changeQuality(this.value)" style="padding:8px; font-size:15px; border-radius:5px;">
@@ -49,9 +52,6 @@ const htmlPage = `
     &nbsp;&nbsp;
     <button id="ledBtn" onclick="toggleLed()" style="padding:8px 15px; font-size:15px; border-radius:5px; cursor:pointer;">💡 Фонарик: ВЫКЛ</button>
   </div>
-
-  <video id="localVideo" autoplay playsinline muted style="display:none;"></video>
-  <canvas id="localCanvas" width="240" height="240" style="display:none;"></canvas>
 
   <script>
     let ws = null;
@@ -100,7 +100,8 @@ const htmlPage = `
     }
 
     function changeQuality(val) {
-      if (ws && ws.readyState === WebSocket.OPEN) ws.send(val === 'AUTO' ? 'Q_MED' : val);
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      ws.send(val === 'AUTO' ? 'Q_MED' : val);
     }
 
     function toggleLed() {
@@ -112,10 +113,13 @@ const htmlPage = `
 
     async function toggleUserCam() {
       const btn = document.getElementById('userCamBtn');
+      const vid = document.getElementById('localVideo');
+
       if (userCamStream) {
         clearInterval(userCamTimer);
         userCamStream.getTracks().forEach(t => t.stop());
         userCamStream = null;
+        vid.style.display = 'none';
         btn.innerText = '📷 Включить мою камеру на экран';
         btn.style.background = '#007bff';
         if (ws && ws.readyState === WebSocket.OPEN) ws.send('FACE_MODE');
@@ -123,9 +127,14 @@ const htmlPage = `
       }
 
       try {
-        userCamStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: 240, height: 240 }, audio: false });
-        const vid = document.getElementById('localVideo');
+        userCamStream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: 'user', width: { ideal: 240 }, height: { ideal: 240 } },
+          audio: false
+        });
         vid.srcObject = userCamStream;
+        vid.style.display = 'block';
+        await vid.play();
+
         const canvas = document.getElementById('localCanvas');
         const ctx = canvas.getContext('2d');
 
@@ -133,16 +142,16 @@ const htmlPage = `
         btn.style.background = '#dc3545';
 
         userCamTimer = setInterval(() => {
-          if (!ws || ws.readyState !== WebSocket.OPEN) return;
+          if (!ws || ws.readyState !== WebSocket.OPEN || vid.readyState < 2) return;
           ctx.drawImage(vid, 0, 0, 240, 240);
           canvas.toBlob((blob) => {
             if (blob && ws.readyState === WebSocket.OPEN) {
               blob.arrayBuffer().then(buf => ws.send(buf));
             }
-          }, 'image/jpeg', 0.45);
-        }, 160);
+          }, 'image/jpeg', 0.4);
+        }, 200);
       } catch (e) {
-        alert('Ошибка камеры: ' + e.message);
+        alert('Не удалось включить камеру: ' + e.message);
       }
     }
 
@@ -223,7 +232,6 @@ wss.on('connection', (ws, req) => {
     ws.on('close', () => { if (micSocket === ws) micSocket = null; });
 
   } else {
-    // Любое другое подключение (и /view, и / со старой вкладки) сразу считается зрителем!
     viewers.add(ws);
     updateStreamState();
     ws.on('message', (msg, isBinary) => {
