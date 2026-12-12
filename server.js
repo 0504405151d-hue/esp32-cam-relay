@@ -10,6 +10,7 @@ let camSocket = null;
 let micSocket = null;
 const viewers = new Set();
 
+// Включаем передачу данных с плат только если есть хотя бы один зритель в браузере
 function updateStreamState() {
   const cmd = viewers.size > 0 ? 'START' : 'STOP';
   if (camSocket && camSocket.readyState === WebSocket.OPEN) camSocket.send(cmd);
@@ -27,6 +28,7 @@ const htmlPage = `
 <body style="font-family:sans-serif; text-align:center; background:#111; color:#fff; margin:0; padding:15px;">
   <h3>ESP32-CAM Live</h3>
   <p id="status" style="color:#aaa;">📡 Ожидание видео и звука...</p>
+  <p id="micStatus" style="color:#888; font-size:14px;">🎤 Звук: ожидание пакетов...</p>
   <img id="video" style="width:100%; max-width:480px; border-radius:10px; background:#222; min-height:240px;" />
   <br><br>
   <button id="btn" onclick="startAll()" style="font-size:18px; padding:12px 25px; cursor:pointer; border-radius:8px; background:#28a745; color:#fff; border:none;">▶ Подключиться (Видео + Звук)</button>
@@ -47,8 +49,9 @@ const htmlPage = `
     let ws = null;
     let ledOn = false;
     let lastFrameTime = 0;
+    let audioPackets = 0;
 
-    // Декодер IMA ADPCM (8 кГц)
+    // Таблицы декодера IMA ADPCM
     const indexTable = [-1,-1,-1,-1,2,4,6,8,-1,-1,-1,-1,2,4,6,8];
     const stepTable = [
       7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,
@@ -100,9 +103,14 @@ const htmlPage = `
       document.getElementById('ledBtn').innerText = ledOn ? '💡 Фонарик: ВКЛ' : '💡 Фонарик: ВЫКЛ';
     }
 
-    function startAll() {
+    async function startAll() {
       document.getElementById('btn').style.display = 'none';
-      const audioCtx = new (window.AudioContext || window.webkitAudioContext)({sampleRate: 8000});
+      const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+      const audioCtx = new AudioContextClass();
+      if (audioCtx.state === 'suspended') {
+        await audioCtx.resume();
+      }
+
       const protocol = location.protocol === 'https:' ? 'wss://' : 'ws://';
       ws = new WebSocket(protocol + location.host + '/view');
       ws.binaryType = 'arraybuffer';
@@ -133,6 +141,11 @@ const htmlPage = `
           if (img.src) URL.revokeObjectURL(img.src);
           img.src = URL.createObjectURL(blob);
         } else if (type === 2) {
+          audioPackets++;
+          if (audioPackets % 10 === 1) {
+            document.getElementById('micStatus').innerText = '🎤 Звук: идет поток (' + audioPackets + ')';
+            document.getElementById('micStatus').style.color = '#4caf50';
+          }
           const float32 = decodeADPCM(payload);
           const buffer = audioCtx.createBuffer(1, float32.length, 8000);
           buffer.getChannelData(0).set(float32);
