@@ -15,10 +15,16 @@ button{cursor:pointer;border:none;border-radius:8px;color:#fff;}
 <p id="micStatus" style="color:#888;font-size:14px;">🎤 Звук: ожидание...</p>
 <img id="video" style="width:100%;max-width:480px;border-radius:10px;background:#222;min-height:240px;" /><br><br>
 <button id="btn" onclick="startAll()" style="font-size:18px;padding:14px 28px;background:#28a745;">▶ ВКЛЮЧИТЬ РОБОТА</button>
-<button id="userCamBtn" onclick="toggleUserCam()" style="display:none;font-size:16px;padding:12px 20px;background:#007bff;margin-top:8px;">📷 Включить мою камеру на экран</button><br>
+<div id="controls" style="display:none;">
+<button id="userCamBtn" onclick="toggleUserCam()" style="font-size:16px;padding:12px 20px;background:#007bff;margin-top:8px;">📷 Включить мою камеру на экран</button>
+<button id="talkBtn" onclick="toggleTalk()" style="font-size:16px;padding:12px 20px;background:#6f42c1;margin-top:8px;">🎙 Говорить через робота</button><br>
+<div style="margin-top:10px;font-size:14px;"><label>Камера: </label><select id="camSel" onchange="camChanged()" style="padding:6px;font-size:14px;border-radius:5px;max-width:260px;"><option value="">По умолчанию (фронтальная)</option></select>
+&nbsp;<label><input type="checkbox" id="mirror" checked> зеркально</label></div>
+<div style="margin-top:8px;font-size:14px;"><label>Громкость на роботе: </label><input type="range" id="talkVol" min="0.5" max="4" step="0.1" value="1.5" style="vertical-align:middle;"></div>
+</div>
 <video id="localVideo" autoplay playsinline muted style="display:none;width:120px;height:120px;border-radius:50%;object-fit:cover;margin:12px auto 0;border:2px solid #007bff;"></video>
 <p id="faceStatus" style="color:#888;font-size:13px;"></p>
-<canvas id="localCanvas" width="80" height="80" style="display:none;"></canvas>
+<canvas id="localCanvas" width="240" height="240" style="display:none;"></canvas>
 <div id="pad">
   <span></span><button data-d="F">⬆️</button><span></span>
   <button data-d="L">⬅️</button><button data-d="S">⏹</button><button data-d="R">➡️</button>
@@ -34,41 +40,118 @@ function decodeADPCM(b){const v=new DataView(b);let p=v.getInt16(0,true),ix=v.ge
 function sendCmd(c){if(ws&&ws.readyState===1)ws.send(c);}
 function toggleLed(){ledOn=!ledOn;sendCmd(ledOn?'LED_ON':'LED_OFF');document.getElementById('ledBtn').innerText=ledOn?'💡 Фонарик: ВКЛ':'💡 Фонарик: ВЫКЛ';}
 
-// ---------- Камера пользователя -> круглый экран ----------
-function stopUserCam(){
+// ---------- Камера пользователя -> круглый экран (JPEG 240x240) ----------
+let frameId=0,encoding=false;
+async function listCams(){
+  try{
+    const sel=document.getElementById('camSel'),cur=sel.value;
+    const cams=(await navigator.mediaDevices.enumerateDevices()).filter(d=>d.kind==='videoinput');
+    sel.innerHTML='<option value="">По умолчанию (фронтальная)</option>';
+    cams.forEach((c,i)=>{const o=document.createElement('option');o.value=c.deviceId;o.textContent=c.label||('Камера '+(i+1));sel.appendChild(o);});
+    sel.value=cur;
+  }catch(e){}
+}
+function stopUserCam(sendOff){
   const btn=document.getElementById('userCamBtn'),vid=document.getElementById('localVideo');
   clearInterval(userCamTimer);userCamTimer=null;
   if(userCamStream)userCamStream.getTracks().forEach(t=>t.stop());
   userCamStream=null;vid.style.display='none';
   btn.innerText='📷 Включить мою камеру на экран';btn.style.background='#007bff';
   document.getElementById('faceStatus').innerText='';
-  sendCmd('FACE_OFF');
+  if(sendOff!==false)sendCmd('FACE_OFF');
 }
-async function toggleUserCam(){
-  if(userCamStream){stopUserCam();return;}
+async function startUserCam(){
   const btn=document.getElementById('userCamBtn'),vid=document.getElementById('localVideo');
+  const devId=document.getElementById('camSel').value;
+  const v=devId?{deviceId:{exact:devId},width:{ideal:480},height:{ideal:480}}:{facingMode:'user',width:{ideal:480},height:{ideal:480}};
   try{
-    userCamStream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user',width:{ideal:160},height:{ideal:160}},audio:false});
-    vid.srcObject=userCamStream;vid.style.display='block';await vid.play();
-    const c=document.getElementById('localCanvas'),ctx=c.getContext('2d',{willReadFrequently:true});
-    btn.innerText='⏹ Выключить мою камеру';btn.style.background='#dc3545';
-    sendCmd('FACE_ON');
-    userCamTimer=setInterval(()=>{
-      if(!ws||ws.readyState!==1||vid.readyState<2)return;
-      if(ws.bufferedAmount>40000)return;               // интернет не успевает — пропускаем кадр
-      // обрезаем по центру в квадрат и уменьшаем до 80x80
-      const vw=vid.videoWidth,vh=vid.videoHeight,s=Math.min(vw,vh);
-      ctx.drawImage(vid,(vw-s)/2,(vh-s)/2,s,s,0,0,80,80);
-      const d=ctx.getImageData(0,0,80,80).data,rgb=new Uint16Array(6400);
-      for(let i=0,j=0;i<d.length;i+=4,j++)rgb[j]=((d[i]>>3)<<11)|((d[i+1]>>2)<<5)|(d[i+2]>>3);
-      const bytes=new Uint8Array(rgb.buffer);
-      // 4 куска по 3200 байт: [номер][данные]
-      for(let n=0;n<4;n++){const ch=new Uint8Array(3201);ch[0]=n;ch.set(bytes.subarray(n*3200,(n+1)*3200),1);ws.send(ch);}
-      facesSent++;
-      document.getElementById('faceStatus').innerText='📷 Отправлено кадров на экран робота: '+facesSent;
-    },250);
-  }catch(e){userCamStream=null;alert('Ошибка камеры: '+e.message);}
+    userCamStream=await navigator.mediaDevices.getUserMedia({video:v,audio:false});
+  }catch(e){userCamStream=null;alert('Ошибка камеры: '+e.message);return;}
+  vid.srcObject=userCamStream;vid.style.display='block';await vid.play();
+  listCams();   // после разрешения видны названия камер
+  const c=document.getElementById('localCanvas'),ctx=c.getContext('2d');
+  btn.innerText='⏹ Выключить мою камеру';btn.style.background='#dc3545';
+  sendCmd('FACE_ON');
+  userCamTimer=setInterval(()=>{
+    if(!ws||ws.readyState!==1||vid.readyState<2||encoding)return;
+    if(ws.bufferedAmount>30000)return;               // интернет не успевает — пропускаем кадр
+    const vw=vid.videoWidth,vh=vid.videoHeight,s=Math.min(vw,vh);
+    ctx.save();
+    if(document.getElementById('mirror').checked){ctx.translate(240,0);ctx.scale(-1,1);}
+    ctx.drawImage(vid,(vw-s)/2,(vh-s)/2,s,s,0,0,240,240);
+    ctx.restore();
+    encoding=true;
+    c.toBlob(async(blob)=>{
+      try{
+        if(!blob||!ws||ws.readyState!==1)return;
+        const bytes=new Uint8Array(await blob.arrayBuffer()),CH=3000,cnt=Math.ceil(bytes.length/CH);
+        if(cnt>13)return;                           // больше 39 КБ — слишком большой кадр
+        frameId=(frameId+1)&255;
+        for(let n=0;n<cnt;n++){
+          const part=bytes.subarray(n*CH,(n+1)*CH),pk=new Uint8Array(part.length+4);
+          pk[0]=0x10;pk[1]=frameId;pk[2]=n;pk[3]=cnt;pk.set(part,4);ws.send(pk);
+        }
+        facesSent++;
+        document.getElementById('faceStatus').innerText='📷 Кадров на экран робота: '+facesSent+' ('+Math.round(bytes.length/1024)+' КБ)';
+      }finally{encoding=false;}
+    },'image/jpeg',0.6);
+  },200);
 }
+async function toggleUserCam(){ if(userCamStream)stopUserCam(); else await startUserCam(); }
+async function camChanged(){ if(userCamStream){stopUserCam(false);await startUserCam();} }
+
+// ---------- Голос пользователя -> динамик робота ----------
+let ac=null,talkStream=null,talkNode=null,talkSrc=null,talkMute=null;
+let ePred=0,eIdx=0,tBuf=new Int16Array(256),tCnt=0,dsAcc=0,dsN=0,dsPos=0;
+function encSample(x){
+  let diff=x-ePred,code=0;if(diff<0){code=8;diff=-diff;}
+  let st=stpT[eIdx],dq=st>>3;
+  if(diff>=st){code|=4;diff-=st;dq+=st;}st>>=1;
+  if(diff>=st){code|=2;diff-=st;dq+=st;}st>>=1;
+  if(diff>=st){code|=1;dq+=st;}
+  ePred+=(code&8)?-dq:dq;ePred=Math.max(-32768,Math.min(32767,ePred));
+  eIdx=Math.max(0,Math.min(88,eIdx+idxT[code]));return code;
+}
+function sendTalkPacket(){
+  const pk=new Uint8Array(133);pk[0]=0x20;
+  pk[1]=ePred&255;pk[2]=(ePred>>8)&255;pk[3]=eIdx;pk[4]=0;
+  for(let i=0;i<256;i+=2){const lo=encSample(tBuf[i]),hi=encSample(tBuf[i+1]);pk[5+i/2]=lo|(hi<<4);}
+  if(ws&&ws.readyState===1&&ws.bufferedAmount<30000)ws.send(pk);
+}
+async function startTalk(){
+  try{
+    talkStream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true},video:false});
+  }catch(e){alert('Ошибка микрофона: '+e.message);return;}
+  if(ac.state==='suspended')await ac.resume();
+  talkSrc=ac.createMediaStreamSource(talkStream);
+  talkNode=ac.createScriptProcessor(2048,1,1);
+  talkMute=ac.createGain();talkMute.gain.value=0;
+  const ratio=ac.sampleRate/8000;
+  ePred=0;eIdx=0;tCnt=0;dsAcc=0;dsN=0;dsPos=0;
+  talkNode.onaudioprocess=(e)=>{
+    const inp=e.inputBuffer.getChannelData(0),vol=parseFloat(document.getElementById('talkVol').value);
+    for(let i=0;i<inp.length;i++){
+      dsAcc+=inp[i];dsN++;dsPos++;
+      if(dsPos>=ratio){                         // 48 кГц -> 8 кГц (усреднение)
+        dsPos-=ratio;
+        let s=Math.round(dsAcc/dsN*32767*vol);dsAcc=0;dsN=0;
+        tBuf[tCnt++]=Math.max(-32768,Math.min(32767,s));
+        if(tCnt===256){sendTalkPacket();tCnt=0;}
+      }
+    }
+  };
+  talkSrc.connect(talkNode);talkNode.connect(talkMute);talkMute.connect(ac.destination);
+  const b=document.getElementById('talkBtn');b.innerText='⏹ Перестать говорить';b.style.background='#dc3545';
+}
+function stopTalk(){
+  if(talkNode){talkNode.disconnect();talkNode.onaudioprocess=null;}
+  if(talkSrc)talkSrc.disconnect();
+  if(talkMute)talkMute.disconnect();
+  if(talkStream)talkStream.getTracks().forEach(t=>t.stop());
+  talkStream=talkNode=talkSrc=talkMute=null;
+  const b=document.getElementById('talkBtn');b.innerText='🎙 Говорить через робота';b.style.background='#6f42c1';
+}
+async function toggleTalk(){ if(talkStream)stopTalk(); else await startTalk(); }
 
 // ---------- Движение ----------
 let moveDir='S',moveTimer=null;
@@ -92,12 +175,13 @@ window.addEventListener('blur',()=>setMove('S'));
 // ---------- Запуск ----------
 async function startAll(){
   document.getElementById('btn').style.display='none';
-  document.getElementById('userCamBtn').style.display='inline-block';
+  document.getElementById('controls').style.display='block';
   document.getElementById('pad').style.display='grid';
-  const AC=window.AudioContext||window.webkitAudioContext,ac=new AC();if(ac.state==='suspended')await ac.resume();
+  listCams();
+  const AC=window.AudioContext||window.webkitAudioContext;ac=new AC();if(ac.state==='suspended')await ac.resume();
   ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/view');ws.binaryType='arraybuffer';let nt=ac.currentTime+0.1;
   ws.onopen=()=>document.getElementById('status').innerText='🟢 Подключено к серверу';
-  ws.onclose=()=>{document.getElementById('status').innerText='📡 Связь потеряна — обнови страницу';if(userCamStream)stopUserCam();setMove('S');};
+  ws.onclose=()=>{document.getElementById('status').innerText='📡 Связь потеряна — обнови страницу';if(userCamStream)stopUserCam();if(talkStream)stopTalk();setMove('S');};
   ws.onmessage=(e)=>{
     if(typeof e.data==='string')return;
     const v=new Uint8Array(e.data),t=v[0],p=e.data.slice(1);
@@ -158,7 +242,7 @@ wss.on('connection', (ws, req) => {
     console.log('[view] зритель зашёл, всего: ' + viewers.size);
     ws.on('message', (m, isBin) => {
       if (isBin) {
-        // куски кадра лица -> ESP32-S3
+        // куски кадра лица (0x10) и голос (0x20) -> ESP32-S3
         if (isOpen(micSocket) && micSocket.bufferedAmount < 64000) { micSocket.send(m, { binary: true }); faceChunks++; }
         else faceDropped++;
         return;
@@ -183,7 +267,7 @@ setInterval(() => {
 // раз в 10 секунд — статистика в логи Render
 setInterval(() => {
   if (faceChunks || faceDropped) {
-    console.log('[face] отправлено на S3 кусков: ' + faceChunks + ', пропущено: ' + faceDropped + ', mic=' + (isOpen(micSocket) ? 'есть' : 'НЕТ'));
+    console.log('[face] отправлено на S3 пакетов (лицо+голос): ' + faceChunks + ', пропущено: ' + faceDropped + ', mic=' + (isOpen(micSocket) ? 'есть' : 'НЕТ'));
     faceChunks = 0; faceDropped = 0;
   }
 }, 10000);
