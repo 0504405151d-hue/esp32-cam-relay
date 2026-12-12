@@ -2,7 +2,10 @@ const http = require('http');
 const WebSocket = require('ws');
 
 const server = http.createServer((req, res) => {
-  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+  res.writeHead(200, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store, no-cache, must-revalidate' // Запрещаем браузеру брать старую страницу из кэша
+  });
   res.end(htmlPage);
 });
 
@@ -24,16 +27,16 @@ const htmlPage = `
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Робот Live (Видео + Звук + Экран)</title>
+  <title>Робот Live</title>
 </head>
 <body style="font-family:sans-serif; text-align:center; background:#111; color:#fff; margin:0; padding:15px;">
-  <h3>Робот Live</h3>
-  <p id="status" style="color:#aaa;">📡 Ожидание подключения...</p>
-  <p id="micStatus" style="color:#888; font-size:14px;">🎤 Звук: ожидание пакетов...</p>
+  <h3>Робот Live (Видео + Звук + Экран)</h3>
+  <p id="status" style="color:#aaa;">📡 Ожидание запуска...</p>
+  <p id="micStatus" style="color:#888; font-size:14px;">🎤 Звук: ожидание...</p>
   <img id="video" style="width:100%; max-width:480px; border-radius:10px; background:#222; min-height:240px;" />
   <br><br>
-  <button id="btn" onclick="startAll()" style="font-size:18px; padding:12px 25px; cursor:pointer; border-radius:8px; background:#28a745; color:#fff; border:none;">▶ Подключиться (Видео + Звук)</button>
-  <button id="userCamBtn" onclick="toggleUserCam()" style="display:none; font-size:16px; padding:10px 18px; cursor:pointer; border-radius:8px; background:#007bff; color:#fff; border:none; margin-top:8px;">📷 Включить мою камеру на экран робота</button>
+  <button id="btn" onclick="startAll()" style="font-size:18px; padding:14px 28px; cursor:pointer; border-radius:8px; background:#28a745; color:#fff; border:none;">▶ ВКЛЮЧИТЬ РОБОТА</button>
+  <button id="userCamBtn" onclick="toggleUserCam()" style="display:none; font-size:16px; padding:12px 20px; cursor:pointer; border-radius:8px; background:#007bff; color:#fff; border:none; margin-top:8px;">📷 Включить мою камеру на экран</button>
   <br><br>
   <div>
     <label>Качество: </label>
@@ -53,7 +56,6 @@ const htmlPage = `
   <script>
     let ws = null;
     let ledOn = false;
-    let lastFrameTime = 0;
     let audioPackets = 0;
     let userCamStream = null;
     let userCamTimer = null;
@@ -98,8 +100,7 @@ const htmlPage = `
     }
 
     function changeQuality(val) {
-      if (!ws || ws.readyState !== WebSocket.OPEN) return;
-      ws.send(val === 'AUTO' ? 'Q_MED' : val);
+      if (ws && ws.readyState === WebSocket.OPEN) ws.send(val === 'AUTO' ? 'Q_MED' : val);
     }
 
     function toggleLed() {
@@ -115,7 +116,7 @@ const htmlPage = `
         clearInterval(userCamTimer);
         userCamStream.getTracks().forEach(t => t.stop());
         userCamStream = null;
-        btn.innerText = '📷 Включить мою камеру на экран робота';
+        btn.innerText = '📷 Включить мою камеру на экран';
         btn.style.background = '#007bff';
         if (ws && ws.readyState === WebSocket.OPEN) ws.send('FACE_MODE');
         return;
@@ -141,7 +142,7 @@ const htmlPage = `
           }, 'image/jpeg', 0.45);
         }, 160);
       } catch (e) {
-        alert('Не удалось включить камеру: ' + e.message);
+        alert('Ошибка камеры: ' + e.message);
       }
     }
 
@@ -158,17 +159,8 @@ const htmlPage = `
       ws.binaryType = 'arraybuffer';
       let nextTime = audioCtx.currentTime + 0.1;
 
-      ws.onopen = () => {
-        document.getElementById('status').innerText = '🟢 Подключено';
-        lastFrameTime = Date.now();
-      };
-      ws.onclose = () => document.getElementById('status').innerText = '📡 Связь потеряна...';
-
-      setInterval(() => {
-        if (ws && ws.readyState === WebSocket.OPEN && Date.now() - lastFrameTime > 4000) {
-          document.getElementById('status').innerText = '📡 Ожидание кадров с камеры...';
-        }
-      }, 2000);
+      ws.onopen = () => document.getElementById('status').innerText = '🟢 Подключено к серверу';
+      ws.onclose = () => document.getElementById('status').innerText = '📡 Связь потеряна';
 
       ws.onmessage = (event) => {
         const view = new Uint8Array(event.data);
@@ -176,7 +168,6 @@ const htmlPage = `
         const payload = event.data.slice(1);
 
         if (type === 1) {
-          lastFrameTime = Date.now();
           document.getElementById('status').innerText = '🟢 В эфире';
           const blob = new Blob([payload], { type: 'image/jpeg' });
           const img = document.getElementById('video');
@@ -231,7 +222,8 @@ wss.on('connection', (ws, req) => {
     });
     ws.on('close', () => { if (micSocket === ws) micSocket = null; });
 
-  } else if (path === '/view') {
+  } else {
+    // Любое другое подключение (и /view, и / со старой вкладки) сразу считается зрителем!
     viewers.add(ws);
     updateStreamState();
     ws.on('message', (msg, isBinary) => {
