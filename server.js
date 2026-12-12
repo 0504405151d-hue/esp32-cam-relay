@@ -10,7 +10,6 @@ let camSocket = null;
 let micSocket = null;
 const viewers = new Set();
 
-// Отправляем START, когда хотя бы один человек открыл страницу, и STOP, когда все вышли
 function updateStreamState() {
   const cmd = viewers.size > 0 ? 'START' : 'STOP';
   if (camSocket && camSocket.readyState === WebSocket.OPEN) camSocket.send(cmd);
@@ -23,17 +22,26 @@ const htmlPage = `
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Управление роботом</title>
+  <title>ESP32-CAM + Mic Live</title>
 </head>
-<body style="font-family:sans-serif; text-align:center; background:#111; color:#fff; margin:0; padding:20px;">
-  <h3>Робот (Прямой эфир)</h3>
+<body style="font-family:sans-serif; text-align:center; background:#111; color:#fff; margin:0; padding:15px;">
+  <h3>ESP32-CAM + Звук Live</h3>
+  <p id="status" style="color:#aaa;">📡 Ожидание подключения...</p>
   <img id="video" style="width:100%; max-width:480px; border-radius:10px; background:#222; min-height:240px;" />
   <br><br>
-  <button id="btn" onclick="startAll()" style="font-size:18px; padding:12px 25px; cursor:pointer; border-radius:8px;">▶ Подключиться к роботу</button>
-  <p id="status" style="color:#aaa;">Нажмите кнопку для запуска</p>
+  <button id="btn" onclick="startAll()" style="font-size:18px; padding:12px 25px; cursor:pointer; border-radius:8px; background:#28a745; color:#fff; border:none;">▶ Включить видео и звук</button>
+  <br><br>
+  <div>
+    <button onclick="sendCmd('FLASH_TOGGLE')" style="padding:10px 15px; font-size:15px;">💡 Фонарик</button>
+    <select onchange="sendCmd('QUALITY:' + this.value)" style="padding:10px; font-size:15px;">
+      <option value="AUTO">Качество: Авто</option>
+      <option value="HIGH">Высокое</option>
+      <option value="LOW">Низкое (экономия)</option>
+    </select>
+  </div>
 
   <script>
-    // Таблицы декодера IMA ADPCM
+    let ws = null;
     const indexTable = [-1,-1,-1,-1,2,4,6,8,-1,-1,-1,-1,2,4,6,8];
     const stepTable = [
       7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,
@@ -65,31 +73,28 @@ const htmlPage = `
           if (code & 8) predictor -= diff;
           else predictor += diff;
 
-          if (predictor > 32767) predictor = 32767;
-          if (predictor < -32768) predictor = -32768;
-
-          index += indexTable[code];
-          if (index < 0) index = 0;
-          if (index > 88) index = 88;
-
+          predictor = Math.max(-32768, Math.min(32767, predictor));
+          index = Math.max(0, Math.min(88, index + indexTable[code]));
           out[outIdx++] = predictor / 32768.0;
         }
       }
       return out;
     }
 
+    function sendCmd(cmd) {
+      if (ws && ws.readyState === WebSocket.OPEN) ws.send(cmd);
+    }
+
     function startAll() {
       document.getElementById('btn').style.display = 'none';
-      document.getElementById('status').innerText = 'Подключение...';
-
       const audioCtx = new (window.AudioContext || window.webkitAudioContext)({sampleRate: 8000});
       const protocol = location.protocol === 'https:' ? 'wss://' : 'ws://';
-      const ws = new WebSocket(protocol + location.host + '/view');
+      ws = new WebSocket(protocol + location.host + '/view');
       ws.binaryType = 'arraybuffer';
       let nextTime = audioCtx.currentTime + 0.1;
 
-      ws.onopen = () => document.getElementById('status').innerText = 'В эфире (ADPCM 8кГц)';
-      ws.onclose = () => document.getElementById('status').innerText = 'Отключено';
+      ws.onopen = () => document.getElementById('status').innerText = '🟢 В эфире';
+      ws.onclose = () => document.getElementById('status').innerText = '🔴 Отключено';
 
       ws.onmessage = (event) => {
         const view = new Uint8Array(event.data);
@@ -150,6 +155,12 @@ wss.on('connection', (ws, req) => {
   } else if (path === '/view') {
     viewers.add(ws);
     updateStreamState();
+    // Пересылаем команды фонарика и качества от зрителя к камере
+    ws.on('message', (msg) => {
+      if (camSocket && camSocket.readyState === WebSocket.OPEN) {
+        camSocket.send(msg.toString());
+      }
+    });
     ws.on('close', () => {
       viewers.delete(ws);
       updateStreamState();
