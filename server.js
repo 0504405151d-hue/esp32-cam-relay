@@ -24,15 +24,16 @@ const htmlPage = `
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>ESP32-CAM + Mic Live</title>
+  <title>Робот Live (Видео + Звук + Экран)</title>
 </head>
 <body style="font-family:sans-serif; text-align:center; background:#111; color:#fff; margin:0; padding:15px;">
-  <h3>ESP32-CAM Live</h3>
-  <p id="status" style="color:#aaa;">📡 Ожидание видео и звука...</p>
+  <h3>Робот Live</h3>
+  <p id="status" style="color:#aaa;">📡 Ожидание подключения...</p>
   <p id="micStatus" style="color:#888; font-size:14px;">🎤 Звук: ожидание пакетов...</p>
   <img id="video" style="width:100%; max-width:480px; border-radius:10px; background:#222; min-height:240px;" />
   <br><br>
   <button id="btn" onclick="startAll()" style="font-size:18px; padding:12px 25px; cursor:pointer; border-radius:8px; background:#28a745; color:#fff; border:none;">▶ Подключиться (Видео + Звук)</button>
+  <button id="userCamBtn" onclick="toggleUserCam()" style="display:none; font-size:16px; padding:10px 18px; cursor:pointer; border-radius:8px; background:#007bff; color:#fff; border:none; margin-top:8px;">📷 Включить мою камеру на экран робота</button>
   <br><br>
   <div>
     <label>Качество: </label>
@@ -46,11 +47,16 @@ const htmlPage = `
     <button id="ledBtn" onclick="toggleLed()" style="padding:8px 15px; font-size:15px; border-radius:5px; cursor:pointer;">💡 Фонарик: ВЫКЛ</button>
   </div>
 
+  <video id="localVideo" autoplay playsinline muted style="display:none;"></video>
+  <canvas id="localCanvas" width="240" height="240" style="display:none;"></canvas>
+
   <script>
     let ws = null;
     let ledOn = false;
     let lastFrameTime = 0;
     let audioPackets = 0;
+    let userCamStream = null;
+    let userCamTimer = null;
 
     const indexTable = [-1,-1,-1,-1,2,4,6,8,-1,-1,-1,-1,2,4,6,8];
     const stepTable = [
@@ -103,13 +109,49 @@ const htmlPage = `
       document.getElementById('ledBtn').innerText = ledOn ? '💡 Фонарик: ВКЛ' : '💡 Фонарик: ВЫКЛ';
     }
 
+    async function toggleUserCam() {
+      const btn = document.getElementById('userCamBtn');
+      if (userCamStream) {
+        clearInterval(userCamTimer);
+        userCamStream.getTracks().forEach(t => t.stop());
+        userCamStream = null;
+        btn.innerText = '📷 Включить мою камеру на экран робота';
+        btn.style.background = '#007bff';
+        if (ws && ws.readyState === WebSocket.OPEN) ws.send('FACE_MODE');
+        return;
+      }
+
+      try {
+        userCamStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: 240, height: 240 }, audio: false });
+        const vid = document.getElementById('localVideo');
+        vid.srcObject = userCamStream;
+        const canvas = document.getElementById('localCanvas');
+        const ctx = canvas.getContext('2d');
+
+        btn.innerText = '⏹ Выключить мою камеру';
+        btn.style.background = '#dc3545';
+
+        userCamTimer = setInterval(() => {
+          if (!ws || ws.readyState !== WebSocket.OPEN) return;
+          ctx.drawImage(vid, 0, 0, 240, 240);
+          canvas.toBlob((blob) => {
+            if (blob && ws.readyState === WebSocket.OPEN) {
+              blob.arrayBuffer().then(buf => ws.send(buf));
+            }
+          }, 'image/jpeg', 0.45);
+        }, 160);
+      } catch (e) {
+        alert('Не удалось включить камеру: ' + e.message);
+      }
+    }
+
     async function startAll() {
       document.getElementById('btn').style.display = 'none';
+      document.getElementById('userCamBtn').style.display = 'inline-block';
+
       const AudioContextClass = window.AudioContext || window.webkitAudioContext;
       const audioCtx = new AudioContextClass();
-      if (audioCtx.state === 'suspended') {
-        await audioCtx.resume();
-      }
+      if (audioCtx.state === 'suspended') await audioCtx.resume();
 
       const protocol = location.protocol === 'https:' ? 'wss://' : 'ws://';
       ws = new WebSocket(protocol + location.host + '/view');
@@ -120,11 +162,11 @@ const htmlPage = `
         document.getElementById('status').innerText = '🟢 Подключено';
         lastFrameTime = Date.now();
       };
-      ws.onclose = () => document.getElementById('status').innerText = '📡 Нет интернета / Связь потеряна...';
+      ws.onclose = () => document.getElementById('status').innerText = '📡 Связь потеряна...';
 
       setInterval(() => {
         if (ws && ws.readyState === WebSocket.OPEN && Date.now() - lastFrameTime > 4000) {
-          document.getElementById('status').innerText = '📡 Слабый сигнал / Ожидание кадров...';
+          document.getElementById('status').innerText = '📡 Ожидание кадров с камеры...';
         }
       }, 2000);
 
@@ -192,9 +234,18 @@ wss.on('connection', (ws, req) => {
   } else if (path === '/view') {
     viewers.add(ws);
     updateStreamState();
-    ws.on('message', (msg) => {
-      if (camSocket && camSocket.readyState === WebSocket.OPEN) {
-        camSocket.send(msg.toString());
+    ws.on('message', (msg, isBinary) => {
+      if (isBinary) {
+        if (micSocket && micSocket.readyState === WebSocket.OPEN) {
+          micSocket.send(msg, { binary: true });
+        }
+      } else {
+        const text = msg.toString();
+        if (text === 'FACE_MODE') {
+          if (micSocket && micSocket.readyState === WebSocket.OPEN) micSocket.send('FACE_MODE');
+        } else if (camSocket && camSocket.readyState === WebSocket.OPEN) {
+          camSocket.send(text);
+        }
       }
     });
     ws.on('close', () => {
